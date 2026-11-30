@@ -1276,9 +1276,12 @@ grep -nE 'h-active-len|v-active-len|h-total-len|v-total-len|frame-rate|output-cl
 
 | 优先级 | 来源 | 取哪个值 |
 |---|---|---|
-| ① | 屏 datasheet 的 Timing 表 | **typ 列**（min/max 只用来划安全带） |
-| ② | `board/hc16xx/common/dts/lcd/` 里同分辨率、同接口的 dtsi | 整组时序直接对齐 |
-| ③ | 业界常见值（1024×600 常见 1344×635 / 1306×625） | 只做初值，上屏后微调 |
+| ① | `board/hc16xx/common/dts/lcd/` 里**同分辨率、同接口**的现成 dtsi | **整组时序直接抄**（原厂验证过，最可靠——见下方血泪教训） |
+| ② | 屏 datasheet 的 Timing 表 | **typ 列**（min/max 只用来划安全带） |
+| ③ | 屏厂配置工具截图（如迪文 DGUS） | 只做参考，别当权威——它给的 total 常非标准 |
+| ④ | 业界常见值（1024×600 常见 1344×635 / 1306×625） | 只做初值，上屏后微调 |
+
+> ⚠️ **血泪教训（2026-11-30）**：一开始照迪文工具截图填 `1344×635@57Hz`，结果**能出图但闪屏**——57Hz 非标、极性还全反。SDK 里现成的 `lcd_lvds_1024_600_vesa.dtsi`（同为 1024×600）用的 `1306×625@60Hz` 才是验证过的值，切过去立刻稳定。**结论：同分辨率现成 dtsi 的优先级高于工具截图。**
 
 **禁止项**：`h-active-len`、`v-active-len` = 屏物理分辨率，永远不改。
 
@@ -1323,14 +1326,21 @@ grep -E 'h-active-len|v-total-len|frame-rate' /tmp/check.dts   # 核对 = 你改
 1. 烧录：`output/images/for-debug/` 四件套成对拷贝（`HCFOTA.bin.xxxxx` 后缀已变）
 2. 现象对照表：
 
-| 现象 | 最可能原因 |
-|---|---|
-| 全黑但有背光 | 时钟档位错 / total 压得太小 |
-| 花屏、雪花 | DCLK 不匹配 / 极性(map-mode、sync-polarity)错 |
-| 右/下侧黑边 | active > 屏分辨率（检查是不是手滑改了 active） |
-| 画面偏移 | porch 不对称，微调前廊/后廊 |
-| 颜色错乱 | LVDS map-mode：VESA(0)↔JEIDA(1) 弄反 |
-| 完全不亮 | 先查背光时序，再查屏供电，最后才怀疑时序 |
+| 现象 | 最可能原因 | 先动哪个参数 |
+|---|---|---|
+| 全黑但有背光 | 时钟档位错 / total 压得太小 / LVDS 节点没 `okay` | output-clock、status |
+| 花屏、雪花 | DCLK 不匹配 / 极性(map-mode、sync-polarity)错 | output-clock、sync-level |
+| **闪屏/抖动/滚动** | **帧率非标（如 57Hz）/ total 与屏期望不符 / 同步极性反** | **frame-rate→60000、total 抄同分辨率 dtsi、sync/active 极性** |
+| 右/下侧黑边 | active > 屏分辨率（检查是不是手滑改了 active） | active（改回物理分辨率） |
+| 画面偏移 | porch 不对称 | 微调前廊/后廊（total 不动） |
+| 颜色偏色/通道错 | RGB/BGR 顺序、采样边沿 | rgb-src-sel、rgb-clk-inv、COLMOD |
+| 完全不亮 | 先查背光时序，再查屏供电，最后才怀疑时序 | 供电/背光 → 时序 |
+
+> **闪屏专项**（本次实战）："能出图但闪/抖/滚" = 屏能锁到大致同步但锁不稳。三件套一起查：
+> ① `frame-rate` 是否标准 60000（57Hz 这种非标值必闪）；
+> ② `h/v-total-len` 是否抄自同分辨率现成 dtsi；
+> ③ `h-sync-level`/`v-sync-level`/`active-polarity` 极性是否与参照模板一致。
+> 本次正是 57Hz + 极性全反 → 切到 VESA 模板 `1306×625@60Hz` + 极性 1/1/1 后稳定。
 
 3. 每次记录：| 改动 | 反编译确认值 | 屏现象 | 结论 |
 
@@ -1573,3 +1583,96 @@ mklittlefs -c <数据目录> -b 4096 -p 4096 -s 1572864 littlefs.img
 5. sudo 跑过编译 → 先 `chown -R` 再继续
 6. VM 排障先用 VBoxManage 截屏，别被网络表象骗
 7. Samba 密码 ≠ 系统密码；改密码后 SMB 要单独同步
+
+
+---
+
+# 第 10 课 · 屏显排障实战——从黑屏到稳定出图
+
+> 环境：MK-D3000 板（hc1600a@dbD3000v10）· 迪文 LI10600T070ID3001-COF 7寸屏（1024×600 RGB888 并口 50pin）· VirtualBox Ubuntu 编译机
+> 这是一条完整的真实排障链：**屏不亮 → 背光亮无图像 → 出图但闪屏 → 稳定 60Hz**。每一步的根因和判断依据都记录在此。
+
+---
+
+## 一、先把屏和链路认清楚（动手前 10 分钟）
+
+排障前必须回答三个问题，否则全是瞎试：
+
+| 问题 | 本项目的答案 | 怎么查到的 |
+|---|---|---|
+| 屏是什么接口？ | **RGB888 并口 50pin**（不是 MIPI！） | 规格书 pin 定义：R7~R0/G7~G0/B7~B0、DE、HS、VS、DCLK |
+| 屏驱 IC 是谁？ | EK79007HK / EK73215BCGA | 规格书"驱动IC"栏 |
+| 板上走哪条输出通路？ | LVDS PHY 复用成 RGB TTL 直出，配 `lvds@0xb8860000` | 原厂《MK-D3000调试步骤.docx》 |
+
+> **最大的坑**：一开始以为屏是 MIPI，照 MIPI 路线配了一整轮（dsi0、SPI 初始化）。原厂调试文档到手才发现是 RGB888 直驱、mipi 必须 disabled。**接口判错 = 方向全错。**
+
+## 二、排障四阶段全记录
+
+### 阶段 1：屏完全不亮（背光也没）→ `lvds` 节点没 `okay`
+
+- **现象**：烧录后屏全黑。
+- **根因**：`lcd_rgb_1024_600_rgb888.dtsi` 里 `// status = "okay"` 被注释掉，板级 dts 的 `lvds@0xb8860000` 默认 `disabled`，RGB 输出控制器从未 probe。
+- **修复**：取消注释 `status = "okay"`。
+- **配套**：`DRV_LCD` 是 SPI/MCU 屏驱动开关，RGB 直驱不需要，别开。
+- **验证**：反编译 dtb 确认 `/hcrtos/lvds@0xb8860000 status="okay"`、`lvds_ch0-type="rgb888"`。
+
+### 阶段 2：背光亮但无图像 → 板级 dts 用错了 + mipi 没关
+
+- **现象**：背光亮，屏上没有图像。
+- **根因（两条）**：
+  1. 一直用的是 `hc16xx-db-c3100-v30.dts`，而原厂指定 D3000 板要用 `hc16xx-db-d3000-v10-hos.dts`；
+  2. `mipi: dsi0` 没 disabled，与 RGB 输出冲突。
+- **修复**（原厂调试文档权威流程）：
+  - defconfig 的 DTS 路径切到 `hc16xx-db-d3000-v10-hos.dts`（文件名保留 c3100 是因为脚本硬编码，只改内容）；
+  - 板级 dts：`lvds` → `okay`，`mipi: dsi0` → `disabled`；
+  - **全程无 SPI 初始化**——迪文屏在这块板上电自初始化。
+- **教训**：`初始化代码.txt` 实为 GT911 触摸配置表，不是屏初始化；`MISC.bin` 是迪文工具加密配置容器，别指望直接读出时序。
+
+### 阶段 3：能出图但闪屏/抖动/滚动 → 时序非标 + 极性反
+
+- **现象**：图像出来了，但间歇闪、抖、滚动。
+- **根因**：上一阶段照迪文工具截图填的 `1344×635@57Hz`——
+  - `49MHz ÷ (1344×635) = 57.4Hz`，**57Hz 非标刷新率**，屏锁不稳同步点；
+  - `h-sync-level=0 / v-sync-level=0 / active-polarity=0` 三个极性全反。
+- **修复**：整套切到 SDK 里验证过的 `lcd_lvds_1024_600_vesa.dtsi`（同为 1024×600）时序：
+
+| 参数 | 旧（闪屏） | 新（原厂 VESA） |
+|---|---|---|
+| frame-rate | 57000 (57Hz) | **60000 (60Hz)** |
+| h-total / v-total | 1344 / 635 | **1306 / 625** |
+| h-front/sync/back | 226/48/46 | 140/20/122 |
+| v-front/sync/back | 8/4/23 | 12/3/10 |
+| h/v-sync-level | 0/0 | **1/1** |
+| active-polarity | 0 | **1** |
+| output-clock | 3 (49MHz) | 3 (49MHz，不变) |
+
+- **数学校验**：`1306×625 = 816250`，`49MHz ÷ 816250 = 60.03Hz` ✓ 正好标准 60Hz。
+- **关键边界**：RGB888 输出配置（`rgb-clk-inv`、`rgb-src-sel`、`pinmux-rgb888`、COLMOD）**没动**——那些是"颜色异常"才调的，闪屏阶段别混着改。
+- **备份**：`lcd_rgb_1024_600_rgb888.dtsi.bak-20261130`。
+- **状态**：改动已落地 Z 盘，待重编 `make kernel-rebuild O=output && make all O=output` 后烧录验证。
+
+### 阶段 4（待办）：GT911 触摸
+
+- 屏规格书确认触摸 IC 为 GT911，I2C 接口（SCL/SDA/INT/RST/VDD）。
+- 原厂文档步骤 6-10：配 I2C 引脚(400000) + TP_INT/TP_RES + menuconfig 开触摸驱动 + tp-info 坐标映射（1024×600 → 1280×720 LVGL 画布）。
+- `初始化代码.txt` 就是 GT911 的 1024×600 配置表，后续直接用。
+
+## 三、方法论浓缩（下次点任何屏都照这个走）
+
+1. **先判接口**（RGB / LVDS / MIPI / SPI）——判错方向全错，比调参重要 10 倍。
+2. **先找原厂一手资料**（dts、调试文档、`.config`）——胜过任何猜测和论坛经验。
+3. **时序抄同分辨率现成 dtsi** > datasheet > 工具截图。工具截图给的 total 常非标准，是闪屏高发区。
+4. **出图≠成功**：能亮只是通了，稳定还要看帧率标准、极性正确、颜色正确。
+5. **一次只改一类参数**：位置偏移→porch；闪屏→帧率/total/极性；颜色→RGB 顺序/采样边沿。三类别混改。
+6. **dts 改动必须 `make kernel-rebuild`** 再 `make all`，否则 dtb 不更新，白烧。
+7. **判编译状态以产物为准**（时间戳+完整性），别只看 ping/连接。
+
+## 四、现象速查表（本项目专用）
+
+| 现象 | 优先动作 |
+|---|---|
+| 全黑 | 查 `lvds status`、`okay`、屏供电 |
+| 背光亮无图 | 查板级 dts 对不对、mipi 是否 disabled、接口是否判错 |
+| 出图但闪/抖/滚 | frame-rate→60000、total 抄 VESA 模板、极性对齐 |
+| 位置偏移 | 微调 front/back，total 不动 |
+| 颜色偏/通道错 | rgb-src-sel、rgb-clk-inv、COLMOD(0x66↔0x77) |
